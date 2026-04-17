@@ -377,6 +377,129 @@ class ArmBase(RolloutBase, ArmBaseConfig):
             cost = cat_sum(cost_list)
         return cost
 
+    def set_world_collision_ignore_links(self, link_names: List[str]):
+        """Ignore world collision for selected links while keeping self-collision active.
+
+        This only updates world collision terms (cost + constraint) by masking out spheres of
+        selected links during world distance queries.
+
+        Args:
+            link_names: List of link names to ignore for world collision checks.
+        """
+        sphere_idx_list = []
+        kin_cfg = self.dynamics_model.robot_model.kinematics_config
+        for link_name in link_names:
+            if link_name not in kin_cfg.link_name_to_idx_map:
+                log_error(link_name + " not found in robot links")
+            sphere_idx_list.append(kin_cfg.get_sphere_index_from_link_name(link_name))
+
+        sphere_idx = None
+        if len(sphere_idx_list) > 0:
+            sphere_idx = torch.unique(torch.cat(sphere_idx_list)).to(
+                device=self.tensor_args.device, dtype=torch.long
+            )
+
+        if (
+            self.cost_cfg.primitive_collision_cfg is not None
+            and hasattr(self, "primitive_collision_cost")
+        ):
+            self.primitive_collision_cost.set_disabled_sphere_indices(sphere_idx)
+        if (
+            self.constraint_cfg.primitive_collision_cfg is not None
+            and hasattr(self, "primitive_collision_constraint")
+        ):
+            self.primitive_collision_constraint.set_disabled_sphere_indices(sphere_idx)
+
+    @staticmethod
+    def _filter_world_by_obstacle_names(
+        world: WorldConfig, obstacle_names: List[str]
+    ) -> WorldConfig:
+        keep = set(obstacle_names)
+        return WorldConfig(
+            sphere=[x for x in world.sphere if x.name in keep],
+            cuboid=[x for x in world.cuboid if x.name in keep],
+            capsule=[x for x in world.capsule if x.name in keep],
+            cylinder=[x for x in world.cylinder if x.name in keep],
+            mesh=[x for x in world.mesh if x.name in keep],
+            blox=[x for x in world.blox if x.name in keep],
+            voxel=[x for x in world.voxel if x.name in keep],
+        )
+
+    def set_world_collision_link_obstacle_filters(
+        self, link_obstacle_filters: Optional[List[Dict[str, List[str]]]]
+    ):
+        """Configure per-link world obstacle filtering for collision checks.
+
+        Each filter dictionary has keys:
+            - "link_names": link names whose spheres use a filtered world checker.
+            - "obstacle_names": world obstacles to keep collision enabled for those links.
+        """
+        selective_filters = []
+        if link_obstacle_filters is None:
+            link_obstacle_filters = []
+
+        base_world_checker = None
+        if self.cost_cfg.primitive_collision_cfg is not None:
+            base_world_checker = self.cost_cfg.primitive_collision_cfg.world_coll_checker
+        elif self.constraint_cfg.primitive_collision_cfg is not None:
+            base_world_checker = self.constraint_cfg.primitive_collision_cfg.world_coll_checker
+
+        if base_world_checker is None or base_world_checker.world_model is None:
+            if hasattr(self, "primitive_collision_cost"):
+                self.primitive_collision_cost.set_selective_world_collision_filters([])
+            if hasattr(self, "primitive_collision_constraint"):
+                self.primitive_collision_constraint.set_selective_world_collision_filters([])
+            return
+
+        kin_cfg = self.dynamics_model.robot_model.kinematics_config
+
+        for filt in link_obstacle_filters:
+            link_names = filt.get("link_names", [])
+            obstacle_names = filt.get("obstacle_names", [])
+            if len(link_names) == 0 or len(obstacle_names) == 0:
+                continue
+
+            sphere_idx_list = []
+            for link_name in link_names:
+                if link_name not in kin_cfg.link_name_to_idx_map:
+                    log_error(link_name + " not found in robot links")
+                sphere_idx_list.append(kin_cfg.get_sphere_index_from_link_name(link_name))
+
+            sphere_idx = torch.unique(torch.cat(sphere_idx_list)).to(
+                device=self.tensor_args.device, dtype=torch.long
+            )
+
+            base_world = base_world_checker.world_model
+            if isinstance(base_world, list):
+                filtered_world = [
+                    self._filter_world_by_obstacle_names(w, obstacle_names) for w in base_world
+                ]
+            else:
+                filtered_world = self._filter_world_by_obstacle_names(base_world, obstacle_names)
+
+            filtered_checker_cfg = WorldCollisionConfig(
+                tensor_args=self.tensor_args,
+                world_model=filtered_world,
+                cache=base_world_checker.cache,
+                n_envs=base_world_checker.n_envs,
+                checker_type=base_world_checker.checker_type,
+                max_distance=base_world_checker.max_distance,
+                max_esdf_distance=base_world_checker.max_esdf_distance,
+            )
+            selective_filters.append(
+                {
+                    "sphere_idx": sphere_idx,
+                    "world_coll_checker": create_collision_checker(filtered_checker_cfg),
+                }
+            )
+
+        if hasattr(self, "primitive_collision_cost"):
+            self.primitive_collision_cost.set_selective_world_collision_filters(selective_filters)
+        if hasattr(self, "primitive_collision_constraint"):
+            self.primitive_collision_constraint.set_selective_world_collision_filters(
+                selective_filters
+            )
+
     def constraint_fn(
         self,
         state: KinematicModelState,

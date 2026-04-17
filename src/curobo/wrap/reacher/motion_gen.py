@@ -39,7 +39,7 @@ from __future__ import annotations
 # Standard Library
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -163,6 +163,14 @@ class MotionGenConfig:
     #: tried again until :attr:`MotionGenPlanConfig.finetune_attempts`.
     optimize_dt: bool = True
 
+    #: Link names to ignore for world collision checks while preserving self-collision.
+    world_collision_ignore_links: List[str] = field(default_factory=list)
+
+    #: Per-link world obstacle filters. Each entry uses keys: "link_names", "obstacle_names".
+    world_collision_link_obstacle_filters: List[Dict[str, List[str]]] = field(
+        default_factory=list
+    )
+
     @staticmethod
     def load_from_robot_config(
         robot_cfg: Union[Union[str, Dict], RobotConfig],
@@ -245,6 +253,8 @@ class MotionGenConfig:
         use_cuda_graph_trajopt_metrics: bool = False,
         trajopt_fix_terminal_action: bool = True,
         trajopt_js_fix_terminal_action: bool = True,
+        world_collision_ignore_links: Optional[List[str]] = None,
+        world_collision_link_obstacle_filters: Optional[List[Dict[str, List[str]]]] = None,
     ):
         """Create a motion generation configuration from robot and world configuration.
 
@@ -488,6 +498,10 @@ class MotionGenConfig:
                 space target planning. When true, the final state is unchanged from initial seed.
                 When false, terminal state can change based on cost. Setting to False will lead to
                 worse accuracy at target joint configuration.
+            world_collision_ignore_links: Link names to ignore for world collisions while keeping
+                self-collision active.
+            world_collision_link_obstacle_filters: Per-link world obstacle filters. Each entry
+                should be a dictionary with keys "link_names" and "obstacle_names".
 
         Returns:
             MotionGenConfig: Instance of motion generation configuration.
@@ -904,6 +918,14 @@ class MotionGenConfig:
             finetune_dt_scale=finetune_dt_scale,
             use_cuda_graph=use_cuda_graph,
             optimize_dt=optimize_dt,
+            world_collision_ignore_links=(
+                [] if world_collision_ignore_links is None else world_collision_ignore_links
+            ),
+            world_collision_link_obstacle_filters=(
+                []
+                if world_collision_link_obstacle_filters is None
+                else world_collision_link_obstacle_filters
+            ),
         )
 
 
@@ -1452,7 +1474,17 @@ class MotionGen(MotionGenConfig):
         self._pose_solver_rollout_list = None
         self._pose_rollout_list = None
         self._kin_list = None
+        self._world_collision_disabled_links: List[str] = list(config.world_collision_ignore_links)
+        self._world_collision_link_obstacle_filters: List[Dict[str, List[str]]] = list(
+            config.world_collision_link_obstacle_filters
+        )
         self.update_batch_size(seeds=self.trajopt_seeds)
+        if len(self._world_collision_disabled_links) > 0:
+            self.set_world_collision_ignore_links(self._world_collision_disabled_links)
+        if len(self._world_collision_link_obstacle_filters) > 0:
+            self.set_world_collision_link_obstacle_filters(
+                self._world_collision_link_obstacle_filters
+            )
 
     def update_batch_size(self, seeds=10, batch=1):
         """Update the batch size for motion generation.
@@ -1836,6 +1868,10 @@ class MotionGen(MotionGenConfig):
         """
         self.world_coll_checker.load_collision_model(world, fix_cache_reference=self.use_cuda_graph)
         self.graph_planner.reset_buffer()
+        if len(self._world_collision_link_obstacle_filters) > 0:
+            self.set_world_collision_link_obstacle_filters(
+                self._world_collision_link_obstacle_filters
+            )
 
     def clear_world_cache(self):
         """Remove all collision objects from collision cache."""
@@ -4187,13 +4223,53 @@ class MotionGen(MotionGenConfig):
         return result
 
     def toggle_link_collision(self, collision_link_names: List[str], enable_flag: bool):
-        if len(collision_link_names) > 0:
-            if enable_flag:
-                for k in collision_link_names:
-                    self.kinematics.kinematics_config.enable_link_spheres(k)
-            else:
-                for k in collision_link_names:
-                    self.kinematics.kinematics_config.disable_link_spheres(k)
+        """Enable or disable world collisions for selected links.
+
+        This updates only world collision checks. Self-collision between robot links remains
+        active.
+
+        Args:
+            collision_link_names: Link names to update.
+            enable_flag: True to enable world collision for links, False to disable.
+        """
+        if len(collision_link_names) == 0:
+            return
+        if enable_flag:
+            self._world_collision_disabled_links = [
+                k for k in self._world_collision_disabled_links if k not in collision_link_names
+            ]
+        else:
+            for k in collision_link_names:
+                if k not in self._world_collision_disabled_links:
+                    self._world_collision_disabled_links.append(k)
+        self.set_world_collision_ignore_links(self._world_collision_disabled_links)
+
+    def set_world_collision_ignore_links(self, link_names: List[str]):
+        """Set links to ignore for world collisions across all rollout components.
+
+        Args:
+            link_names: Link names that should ignore world collisions.
+        """
+        self._world_collision_disabled_links = list(dict.fromkeys(link_names))
+        for rollout in self.get_all_rollout_instances():
+            if hasattr(rollout, "set_world_collision_ignore_links"):
+                rollout.set_world_collision_ignore_links(self._world_collision_disabled_links)
+
+    def set_world_collision_link_obstacle_filters(
+        self, link_obstacle_filters: List[Dict[str, List[str]]]
+    ):
+        """Set per-link world obstacle filters for all rollout components.
+
+        Args:
+            link_obstacle_filters: List of dictionaries with keys "link_names" and
+                "obstacle_names".
+        """
+        self._world_collision_link_obstacle_filters = link_obstacle_filters
+        for rollout in self.get_all_rollout_instances():
+            if hasattr(rollout, "set_world_collision_link_obstacle_filters"):
+                rollout.set_world_collision_link_obstacle_filters(
+                    self._world_collision_link_obstacle_filters
+                )
 
     def plan_grasp(
         self,

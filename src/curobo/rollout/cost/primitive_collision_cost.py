@@ -10,7 +10,7 @@
 #
 # Standard Library
 from dataclasses import dataclass
-from typing import Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 # Third Party
 import torch
@@ -104,8 +104,139 @@ class PrimitiveCollisionCost(CostBase, PrimitiveCollisionCostConfig):
         self.int_mat = None
         self._fd_matrix = None
         self._collision_query_buffer = CollisionQueryBuffer()
+        self._disabled_sphere_idx: Optional[List[int]] = None
+        self._selective_world_collision_filters: List[Dict[str, Any]] = []
+
+    def set_disabled_sphere_indices(
+        self, sphere_idx: Optional[Union[torch.Tensor, List[int]]]
+    ):
+        """Disable a subset of robot spheres for world-collision queries only.
+
+        Args:
+            sphere_idx: Sphere indices to ignore in world collision queries. Set to None or
+                empty list/tensor to clear masking.
+        """
+        if sphere_idx is None:
+            self._disabled_sphere_idx = None
+            return
+        if isinstance(sphere_idx, list):
+            if len(sphere_idx) == 0:
+                self._disabled_sphere_idx = None
+                return
+            self._disabled_sphere_idx = sorted(set([int(i) for i in sphere_idx]))
+            return
+        if sphere_idx.numel() == 0:
+            self._disabled_sphere_idx = None
+            return
+        self._disabled_sphere_idx = sorted(set([int(i) for i in sphere_idx.view(-1).tolist()]))
+
+    def _get_world_query_spheres(self, robot_spheres_in: torch.Tensor) -> torch.Tensor:
+        if self._disabled_sphere_idx is None:
+            return robot_spheres_in
+        world_query_spheres = robot_spheres_in.clone()
+        # Avoid advanced indexing here, as it can materialize a host-side index tensor during
+        # CUDA graph capture and trigger forbidden CPU->CUDA copies.
+        for sphere_idx in self._disabled_sphere_idx:
+            world_query_spheres[..., sphere_idx, 3] = -100.0
+        return world_query_spheres
+
+    def set_selective_world_collision_filters(self, filters: Optional[List[Dict[str, Any]]]):
+        """Set per-sphere filters that query distance against alternate world checkers.
+
+        Each filter dictionary must include:
+            - "sphere_idx": list or tensor of sphere indices.
+            - "world_coll_checker": WorldCollision instance with filtered obstacles.
+        """
+        self._selective_world_collision_filters = []
+        if filters is None:
+            return
+        for filt in filters:
+            if "sphere_idx" not in filt or "world_coll_checker" not in filt:
+                continue
+            sphere_idx = filt["sphere_idx"]
+            if isinstance(sphere_idx, torch.Tensor):
+                sphere_idx = sphere_idx.view(-1).tolist()
+            if sphere_idx is None or len(sphere_idx) == 0:
+                continue
+            self._selective_world_collision_filters.append(
+                {
+                    "sphere_idx": sorted(set([int(i) for i in sphere_idx])),
+                    "world_coll_checker": filt["world_coll_checker"],
+                    "collision_query_buffer": CollisionQueryBuffer(),
+                }
+            )
+
+    def _apply_selective_world_collision_filters(
+        self,
+        robot_spheres_in: torch.Tensor,
+        dist: torch.Tensor,
+        env_query_idx: Optional[torch.Tensor] = None,
+        use_sweep: bool = False,
+    ) -> torch.Tensor:
+        if len(self._selective_world_collision_filters) == 0:
+            return dist
+
+        for filt in self._selective_world_collision_filters:
+            checker = filt["world_coll_checker"]
+            query_buffer = filt["collision_query_buffer"]
+            query_buffer.update_buffer_shape(
+                robot_spheres_in.shape, self.tensor_args, checker.collision_types
+            )
+
+            if use_sweep:
+                if self.classify:
+                    f_dist = checker.get_swept_sphere_collision(
+                        robot_spheres_in,
+                        query_buffer,
+                        self.weight,
+                        sweep_steps=self.sweep_steps,
+                        activation_distance=self.activation_distance,
+                        speed_dt=self.speed_dt,
+                        enable_speed_metric=self.use_speed_metric,
+                        env_query_idx=env_query_idx,
+                        return_loss=self.return_loss,
+                    )
+                else:
+                    f_dist = checker.get_swept_sphere_distance(
+                        robot_spheres_in,
+                        query_buffer,
+                        self.weight,
+                        sweep_steps=self.sweep_steps,
+                        activation_distance=self.activation_distance,
+                        speed_dt=self.speed_dt,
+                        enable_speed_metric=self.use_speed_metric,
+                        env_query_idx=env_query_idx,
+                        return_loss=self.return_loss,
+                        sum_collisions=self.sum_collisions,
+                    )
+            else:
+                if self.classify:
+                    f_dist = checker.get_sphere_collision(
+                        robot_spheres_in,
+                        query_buffer,
+                        self.weight,
+                        activation_distance=self.activation_distance,
+                        env_query_idx=env_query_idx,
+                        return_loss=self.return_loss,
+                    )
+                else:
+                    f_dist = checker.get_sphere_distance(
+                        robot_spheres_in,
+                        query_buffer,
+                        self.weight,
+                        activation_distance=self.activation_distance,
+                        env_query_idx=env_query_idx,
+                        return_loss=self.return_loss,
+                        sum_collisions=self.sum_collisions,
+                    )
+
+            for sphere_idx in filt["sphere_idx"]:
+                dist[..., sphere_idx] = f_dist[..., sphere_idx]
+
+        return dist
 
     def sweep_kernel_fn(self, robot_spheres_in, env_query_idx: Optional[torch.Tensor] = None):
+        robot_spheres_in = self._get_world_query_spheres(robot_spheres_in)
         self._collision_query_buffer.update_buffer_shape(
             robot_spheres_in.shape, self.tensor_args, self.world_coll_checker.collision_types
         )
@@ -123,6 +254,9 @@ class PrimitiveCollisionCost(CostBase, PrimitiveCollisionCostConfig):
             env_query_idx=env_query_idx,
             return_loss=self.return_loss,
         )
+        dist = self._apply_selective_world_collision_filters(
+            robot_spheres_in, dist, env_query_idx=env_query_idx, use_sweep=True
+        )
         if self.classify:
             cost = weight_collision(dist, self.sum_distance)
         else:
@@ -130,6 +264,7 @@ class PrimitiveCollisionCost(CostBase, PrimitiveCollisionCostConfig):
         return cost
 
     def sweep_fn(self, robot_spheres_in, env_query_idx: Optional[torch.Tensor] = None):
+        robot_spheres_in = self._get_world_query_spheres(robot_spheres_in)
         batch_size, horizon, n_spheres, _ = robot_spheres_in.shape
         # add intermediate spheres to account for discretization:
         new_horizon = (horizon - 1) * self.sweep_steps
@@ -160,6 +295,9 @@ class PrimitiveCollisionCost(CostBase, PrimitiveCollisionCostConfig):
             env_query_idx=env_query_idx,
             return_loss=self.return_loss,
         )
+        dist = self._apply_selective_world_collision_filters(
+            sampled_spheres, dist, env_query_idx=env_query_idx, use_sweep=False
+        )
         dist = dist.view(batch_size, new_horizon, n_spheres)
 
         if self.classify:
@@ -170,6 +308,7 @@ class PrimitiveCollisionCost(CostBase, PrimitiveCollisionCostConfig):
         return cost
 
     def discrete_fn(self, robot_spheres_in, env_query_idx: Optional[torch.Tensor] = None):
+        robot_spheres_in = self._get_world_query_spheres(robot_spheres_in)
         self._collision_query_buffer.update_buffer_shape(
             robot_spheres_in.shape, self.tensor_args, self.world_coll_checker.collision_types
         )
@@ -184,6 +323,9 @@ class PrimitiveCollisionCost(CostBase, PrimitiveCollisionCostConfig):
             activation_distance=self.activation_distance,
             return_loss=self.return_loss,
             sum_collisions=self.sum_collisions,
+        )
+        dist = self._apply_selective_world_collision_filters(
+            robot_spheres_in, dist, env_query_idx=env_query_idx, use_sweep=False
         )
 
         if self.classify:
